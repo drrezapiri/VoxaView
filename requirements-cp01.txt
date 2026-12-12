@@ -1,0 +1,5 @@
+# Linux x86-64 validation on CPython 3.11.18.
+numpy==2.4.6
+pydicom==3.0.2
+PySide6-Essentials==6.12.1
+shiboken6==6.12.1
