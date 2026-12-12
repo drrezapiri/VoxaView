@@ -1,0 +1,6 @@
+VoxaView
+Copyright (c) 2026 Reza Piri.
+
+This workstation includes adapted imaging, navigation, interface and account
+management code originally developed by Reza Piri. Runtime dependencies are
+installed separately and retain their own licenses and notices.

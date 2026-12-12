@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voxaview"
+version = "0.1.0.dev0"
+description = "Native medical imaging research workstation"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26,<3", "pydicom>=3,<4", "PySide6-Essentials>=6.7,<7"]
+
+[project.gui-scripts]
+voxaview = "voxaview.app.bootstrap:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"voxaview.app" = ["assets/*.png"]
