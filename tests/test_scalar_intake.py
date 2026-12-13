@@ -425,6 +425,28 @@ class ScalarWindow(unittest.TestCase):
             warn.assert_called_once()
         self.assertIs(w.frame, active)
 
+    def test_blank_middle_slice_draws_placeholder_and_keeps_real_volume(self):
+        w = self.window
+        path = self.root / "blank-middle.nrrd"
+        source = sitk.ReadImage(str(self.root / "scalar.nrrd"))
+        voxels = sitk.GetArrayFromImage(source)
+        voxels[1] = np.nan
+        image = sitk.GetImageFromArray(voxels)
+        image.CopyInformation(source)
+        sitk.WriteImage(image, str(path))
+        with patch.object(
+            w,
+            "create_series_placeholder_thumbnail",
+            wraps=w.create_series_placeholder_thumbnail,
+        ) as placeholder:
+            self.assertTrue(w.open_paths([path]))
+            placeholder.assert_called_once_with("NRRD", target_size=128)
+        self.assertFalse(w.series_list.item(0).icon().isNull())
+        self.assertIn("3 slices", w.series_list.item(0).toolTip())
+        np.testing.assert_array_equal(w.frame.image, voxels[0])
+        w.slice_slider.setValue(2)
+        np.testing.assert_array_equal(w.frame.image, voxels[2])
+
     def test_changed_duplicate_nrrd_never_overwrites_existing_payload(self):
         path = self.root / "scalar.nrrd"
         w = self.window
