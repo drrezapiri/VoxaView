@@ -383,13 +383,17 @@ class Nav2AxialEngine:
         else:
             dataset = self._read_dataset(entries[index])
             pixel_plane = np.asarray(dataset.pixel_array)
+        return self.frame_from_pixels(uid, dataset, pixel_plane, series_info)
+
+    def frame_from_pixels(self, uid, dataset, pixel_plane, series_info):
+        """Apply the effective frame transform before creating the native raster."""
         image = self._ensure_2d(self._rescaled_image(dataset, pixel_plane))
         info = series_info.get(uid, {}) or {}
         modality = str(getattr(dataset, "Modality", "") or info.get("modality", "") or "OT").upper()
         return Nav2AxialFrame(
             image=np.ascontiguousarray(image, dtype=np.float32),
             series_uid=uid,
-            source_type=source_type,
+            source_type="DICOM",
             modality=modality,
             photometric=str(getattr(dataset, "PhotometricInterpretation", "") or "").upper(),
             window_center=self._first_number(getattr(dataset, "WindowCenter", None)),

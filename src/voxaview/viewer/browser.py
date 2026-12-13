@@ -216,7 +216,7 @@ class SeriesBrowser:
                 pixmap.rect(),
                 (
                     Qt.AlignmentFlag.AlignCenter
-                    | Qt.AlignmentFlag.TextWordWrap
+                    | Qt.TextFlag.TextWordWrap
                 ),
                 str(label)[:12]
             )

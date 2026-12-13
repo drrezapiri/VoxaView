@@ -1,0 +1,3 @@
+-r requirements-cp01.txt
+nibabel==5.5.0
+SimpleITK==2.5.8
