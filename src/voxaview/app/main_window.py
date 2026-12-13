@@ -31,6 +31,7 @@ from voxaview.app.qt import (
     Qt,
 )
 
+from pathlib import Path
 import re
 import warnings
 import numpy as np
@@ -40,6 +41,10 @@ from voxaview.app.icons import create_viewport_control_icon
 from voxaview.app.layout import WorkstationLayout
 from voxaview.app.session import VoxaViewAuthDialog
 from voxaview.data.local_io import discover, IntakeError, patient_position
+from voxaview.data.local_io import file_signature
+from voxaview.data.series import classify, append_studies, reference_signatures
+from voxaview.data.volumes import load_volume
+from voxaview.viewer.intake_dialogs import IntakeDialogs
 from voxaview.viewer.axial import Nav2AxialEngine
 from voxaview.viewer.browser import SeriesBrowser, SeriesListWidget
 from voxaview.viewer.controls import DisplayControls, ViewToolPalette, RightPaletteSelector
@@ -47,7 +52,7 @@ from voxaview.viewer.navigation import Nav2NavigationCore
 from voxaview.viewer.viewport import DicomImageWidget
 
 
-class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls):
+class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls, IntakeDialogs):
     def __init__(self, manager, username, log, settings=None):
         super().__init__()
         self.auth_manager = manager
@@ -56,6 +61,9 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
         self.app_settings = settings or QSettings("VoxaView", "VoxaView")
         self.dark_ui_enabled = self.app_settings.value("appearance/dark_ui", False, type=bool)
         self.debug_console = None
+        self.selected_series = {}
+        self.series_edit_states = {}
+        self.role_plans = {}
         self.studies = {}
         self.study_key = None
         self.study = None
@@ -114,6 +122,8 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
             }
             """
         )
+        self.series_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.series_list.customContextMenuRequested.connect(self.show_series_browser_context_menu)
         self.series_list.currentRowChanged.connect(self.select_series)
         left_widget = QWidget()
         left_widget.setObjectName("SeriesPanel")
@@ -288,6 +298,8 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
         menu = self.menuBar().addMenu("&File")
         menu.addAction("Open File...", self.open_files, QKeySequence("Ctrl+O"))
         menu.addAction("Open Directory...", self.open_directory)
+        self.plans_action = menu.addAction("Reviewed Segmentation Plans…", self.show_role_plans)
+        self.plans_action.setEnabled(False)
         menu.addSeparator()
         menu.addAction("Log Out...", self.logout_current_user)
         menu.addAction("Exit", self.close, QKeySequence("Ctrl+Q"))
@@ -313,7 +325,8 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
         self.theme_toggle_button = QPushButton("Dark UI")
         self.theme_toggle_button.setCheckable(True)
         self.theme_toggle_button.toggled.connect(self.set_dark_ui_enabled)
-        for widget in (QLabel("Tool: W/L"), QLabel("Plane: Axial"), self.status_slice_label,
+        self.status_plane_label = QLabel("Plane: Axial")
+        for widget in (QLabel("Tool: W/L"), self.status_plane_label, self.status_slice_label,
                        self.status_wl_label, self.status_pixel_label, self.theme_toggle_button):
             self.statusBar().addPermanentWidget(widget)
 
@@ -328,68 +341,175 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
         self.debug_console.raise_()
 
     def open_files(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "Open File", "", "DICOM files (*);;All files (*)")
-        return self.open_paths(paths)
+        paths, _ = QFileDialog.getOpenFileNames(self, "Open File", "", "Supported Imaging Files (*.dcm *.dicom *.nii *.nii.gz *.nrrd *.nhdr);;"
+                                            "NIfTI (*.nii *.nii.gz);;NRRD (*.nrrd *.nhdr);;DICOM (*.dcm *.dicom);;All Files (*)")
+        return self.open_paths(paths, mode=None)
 
     def open_directory(self):
         path = QFileDialog.getExistingDirectory(self, "Open Directory")
-        return self.open_paths([path] if path else [])
+        return self.open_paths([path] if path else [], mode=None)
 
     def show_error(self, reason):
         self.log.append("WARNING", reason, source="DICOM")
         self.statusBar().showMessage(reason, 10000)
-        QMessageBox.warning(self, "DICOM Images", reason)
+        QMessageBox.warning(self, "Open Imaging Data", reason)
 
-    def open_paths(self, paths):
+    def collect_loaded_reference_signatures(self):
+        return reference_signatures(self.studies)
+
+    def show_role_plans(self):
+        rows = []
+        for path, target in self.role_plans.items():
+            label = target
+            if isinstance(target, tuple):
+                key, uid = target
+                label = self.studies[key].info[uid]["description"]
+            rows.append(f"{Path(path).name} → {label}")
+        QMessageBox.information(self, "Reviewed Segmentation Plans",
+                                "Session plans only. No mask pixels are loaded.\n\n" + "\n".join(rows))
+
+    def confirm_discard_plans(self):
+        if not self.role_plans:
+            return True
+        buttons = QMessageBox.StandardButton
+        return QMessageBox.question(self, "Unsaved Series Changes",
+            "Discard reviewed segmentation plans for this session?", buttons.Discard | buttons.Cancel,
+            buttons.Cancel) == buttons.Discard
+
+    def open_paths(self, paths, mode="replace"):
         if not paths:
             return False
         try:
-            # Third-party parser warnings can include raw metadata. Report intake failures by category.
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)
-                studies = discover(paths)
-            key = next(iter(studies))
-            prepared = self.prepare_study(studies[key])
+                dicom, nrrd, candidates, ignored = classify(paths)
+                if mode is None:
+                    mode = self.choose_unified_open_mode()
+                if mode not in ("add", "replace"):
+                    return False
+                reviewed = self.review_unified_nifti_roles(candidates, mode == "add", len(nrrd) + bool(dicom))
+                if reviewed is None:
+                    return False
+                incoming = discover(dicom) if dicom else {}
+                for path in [*nrrd, *(Path(c["path"]) for c in reviewed if c["role"] == "image")]:
+                    key, study = load_volume(path)
+                    incoming[key] = study
+                for candidate in reviewed:
+                    if file_signature(Path(candidate["path"])) != candidate["file_signature"]:
+                        raise IntakeError("A NIfTI changed during role review. Reopen the selection.")
+                plans = self.role_plans.copy() if mode == "add" else {}
+                protected = {t for t in plans.values() if isinstance(t, tuple)}
+                studies = append_studies(self.studies, incoming, protected) if mode == "add" else incoming
+                masks = [c for c in reviewed if c["role"] == "segmentation"]
+                signatures = reference_signatures(studies) if masks else []
+                kept_plans = 0
+                for candidate in masks:
+                    target = self.choose_matching_reference_for_nifti(candidate, signatures)
+                    if target:
+                        plan = (target["study_key"], target["uid"])
+                    elif candidate["open_target_kind"] == "independent" or self.confirm_independent_plan():
+                        plan = "Independent"
+                    else:
+                        continue
+                    plans[candidate["path"]] = plan
+                    kept_plans += 1
+                if not incoming and not kept_plans:
+                    return False
+                # A plan alone never removes an existing intensity background.
+                if not incoming and mode == "replace" and self.studies:
+                    studies = self.studies
+                key = None
+                if incoming:
+                    choices = [(k, u) for k, item in incoming.items() for u in item.series]
+                    key, uid = choices[0]
+                    if mode == "add":
+                        key, uid = next(((k, u) for k, u in choices
+                                         if k not in self.studies or u not in self.studies[k].series), (key, uid))
+                    prepared = self.prepare_study(studies[key], uid, restore=(mode == "add"), key=key)
+                if mode == "replace" and not self.confirm_discard_plans():
+                    return False
         except IntakeError as error:
             self.show_error(str(error))
             return False
-        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError, EOFError):
-            self.show_error("The selected DICOM images could not be opened.")
+        except Exception:
+            self.show_error("The selected imaging data could not be opened. Check the files and geometry.")
             return False
+        if mode == "add":
+            self.cache_current_series_view()
+        elif incoming:
+            self.selected_series.clear()
+            self.series_edit_states.clear()
+        self.role_plans = plans
+        self.plans_action.setEnabled(bool(plans))
         self.studies = studies
-        with QSignalBlocker(self.study_combo):
-            self.study_combo.clear()
-            for ordinal, (study_key, study) in enumerate(studies.items(), 1):
-                self.study_combo.addItem(f"{ordinal}. {study.label}", study_key)
-        self.study_combo.setVisible(len(studies) > 1)
-        self.install_study(key, prepared)
-        self.log.append("INFO", "Classic DICOM imported.", source="Import")
+        if key is not None:
+            with QSignalBlocker(self.study_combo):
+                self.study_combo.clear()
+                for ordinal, (study_key, study) in enumerate(studies.items(), 1):
+                    self.study_combo.addItem(f"{ordinal}. {study.label}", study_key)
+                self.study_combo.setCurrentIndex(list(studies).index(key))
+            self.study_combo.setVisible(len(studies) > 1)
+            self.install_study(key, prepared)
+        self.log.append("INFO", "Local imaging selection reviewed.", source="Import")
+        summary = f"Open completed. {ignored} unsupported file(s) ignored."
+        if plans:
+            summary += f" {len(plans)} segmentation plan(s) retained for this session. No mask pixels loaded."
+        self.statusBar().showMessage(summary, 8000)
         return True
 
-    def prepare_study(self, study):
+    def cache_current_series_view(self):
+        if self.frame is None:
+            return
+        self.series_edit_states[self.study_key, self.frame.series_uid] = self.current_view_state()
+
+    def current_view_state(self):
+        w = self.image_widget
+        uid = self.frame.series_uid
+        plane = self.slice_slider.value()
+        frames = self.study.planes.get(uid)
+        return dict(slice=plane, width_level=self.window_level(),
+                    preset=self.viewport_window_combo.currentText(), zoom=w.zoom_factor,
+                    pan=w.pan_offset, sop=str(self.frame.dataset.SOPInstanceUID),
+                    frame_number=frames[plane][1] if frames else None)
+
+    def saved_state(self, study, key, uid):
+        if self.frame and (key, uid) == (self.study_key, self.frame.series_uid):
+            state = self.current_view_state()
+        else:
+            state = self.series_edit_states.get((key, uid), {})
+        plane = min(state.get("slice", 0), study.count(uid)-1)
+        if state and uid in study.planes:
+            # An append can move the selected physical plane in a sorted stack.
+            plane = next((i for i, (_, number, ds) in enumerate(study.planes[uid])
+                          if str(ds.SOPInstanceUID) == state["sop"] and number == state["frame_number"]), plane)
+        return state, plane
+
+    def prepare_study(self, study, uid=None, restore=True, key=None):
         engine = Nav2AxialEngine()
         thumbs = []
-        for i, paths in enumerate(study.series.values()):
-            frame = study.read_frame(engine, i, len(paths)//2)
+        for i, series_uid in enumerate(study.series):
+            frame = study.read_frame(engine, i, study.count(series_uid)//2)
             thumbs.append(self.create_series_thumbnail_from_array(
                 frame.image, frame.photometric, frame.window_center, frame.window_width, 128))
-        first = study.read_frame(engine, 0, 0)
-        return engine, thumbs, first
+        uid = uid or self.selected_series.get(key) or next(iter(study.series))
+        index = list(study.series).index(uid)
+        state, plane = self.saved_state(study, key, uid) if restore else ({}, 0)
+        return engine, thumbs, index, plane, study.read_frame(engine, index, plane), state
 
     def install_study(self, key, prepared):
-        engine, thumbnails, first = prepared
+        engine, thumbnails, index, plane, frame, state = prepared
         self.engine.clear()
         self.engine = engine
         self.study_key = key
         self.study = self.studies[key]
+        self.series_source_types = self.study.source_types
         self.navigation.clear_cell(0)
-        self.image_widget.reset_view()
         with QSignalBlocker(self.series_list):
             self.series_list.clear()
-            for (uid, paths), thumb in zip(self.study.series.items(), thumbnails):
-                self.add_series_browser_item(uid, self.study.info[uid], len(paths), thumb)
-            self.series_list.setCurrentRow(0)
-        self.assign_frame(0, first)
+            for uid, thumb in zip(self.study.series, thumbnails):
+                self.add_series_browser_item(uid, self.study.info[uid], self.study.count(uid), thumb)
+            self.series_list.setCurrentRow(index)
+        self.assign_frame(index, frame, plane, state)
         self.viewport_toolbar.setEnabled(True)
         self.right_palette_container.setEnabled(True)
 
@@ -397,39 +517,55 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
         keys = list(self.studies)
         if not 0 <= index < len(keys):
             return
+        key = keys[index]
         try:
-            prepared = self.prepare_study(self.studies[keys[index]])
+            prepared = self.prepare_study(self.studies[key], key=key)
         except Exception:
             with QSignalBlocker(self.study_combo):
                 self.study_combo.setCurrentIndex(keys.index(self.study_key))
             self.show_error("The selected study is no longer readable.")
             return
-        self.install_study(keys[index], prepared)
+        self.cache_current_series_view()
+        self.install_study(key, prepared)
 
     def select_series(self, index):
         if self.study is None or not 0 <= index < len(self.study.series):
             return
+        uid = list(self.study.series)[index]
         try:
-            frame = self.study.read_frame(self.engine, index, 0)
+            state, plane = self.saved_state(self.study, self.study_key, uid)
+            frame = self.study.read_frame(self.engine, index, plane)
         except Exception:
             with QSignalBlocker(self.series_list):
                 self.series_list.setCurrentRow(self.navigation.cell(0).series_index)
             self.show_error("The selected series is no longer readable.")
             return
-        self.assign_frame(index, frame)
+        self.cache_current_series_view()
+        self.assign_frame(index, frame, plane, state)
 
-    def assign_frame(self, index, frame):
+    def assign_frame(self, index, frame, plane, state):
         self.frame = frame
+        self.selected_series[self.study_key] = frame.series_uid
+        self.image_widget.reset_view()
+        if state:
+            self.image_widget.zoom_factor = state["zoom"]
+            self.image_widget.pan_offset = state["pan"]
         self.navigation.assign_series(0, index, context={
-            "series_index": index, "slice": 0, "orientation": "axial",
+            "series_index": index, "slice": plane, "orientation": "axial",
             "zoom": self.image_widget.zoom_factor,
             "pan": (self.image_widget.pan_offset.x(), self.image_widget.pan_offset.y()),
         })
         self.navigation.select_cell(0)
         self.image_widget.drag_mode = None
+        directions = np.array(frame.dataset.ImageOrientationPatient).reshape(2, 3)
+        normal = np.cross(*directions)
+        self.status_plane_label.setText("Plane: " + ("Sagittal", "Coronal", "Axial")[np.argmax(abs(normal))])
+        cache = self.study.volumes.get(frame.series_uid)
+        if cache and not cache["physical_grid"]:
+            self.status_plane_label.setText("Plane: Native grid")
         with QSignalBlocker(self.slice_slider):
-            self.slice_slider.setRange(0, len(self.study.series[frame.series_uid])-1)
-            self.slice_slider.setValue(0)
+            self.slice_slider.setRange(0, self.study.count(frame.series_uid)-1)
+            self.slice_slider.setValue(plane)
         with QSignalBlocker(self.viewport_window_combo):
             self.viewport_window_combo.clear()
             self.viewport_window_combo.addItems(
@@ -438,7 +574,10 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
                        self.vascular_liver_button, self.cns_button, self.stroke_button, self.hemorrhage_button):
             button.setEnabled(frame.modality == "CT")
         self.viewport_custom_wl_container.hide()
-        self.set_auto_window()
+        if state:
+            self.set_window_level(*state["width_level"], preset=state["preset"])
+        else:
+            self.set_auto_window()
 
     def slider_slice_changed(self, index):
         if self.frame is None:
@@ -453,7 +592,11 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
             return
         self.frame = frame
         self.navigation.set_slice(0, index)
-        self.render_frame()
+        if (self.viewport_window_combo.currentText() == "Auto" and
+                self.study.planes.get(frame.series_uid) and self.study.planes[frame.series_uid][index][1] is not None):
+            self.set_auto_window()
+        else:
+            self.render_frame()
 
     def change_slice(self, step):
         self.slice_slider.setValue(self.slice_slider.value() + step)
@@ -469,6 +612,10 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
         ds = self.frame.dataset
         value = self.frame.image[row, column]
         unit = str(getattr(ds, "RescaleType", "") or getattr(ds, "Units", ""))
+        cache = self.study.volumes.get(self.frame.series_uid)
+        if cache and not cache["physical_grid"]:
+            self.status_pixel_label.setText(f"{value:g} {unit}   Voxel: {column}, {row}, {self.slice_slider.value()}")
+            return
         xyz = patient_position(ds, row, column)
         self.status_pixel_label.setText(
             f"{value:g} {unit}   XYZ: {xyz[0]:.1f}, {xyz[1]:.1f}, {xyz[2]:.1f} mm")
@@ -682,10 +829,14 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
             super().keyPressEvent(event)
 
     def logout_current_user(self):
+        if not self.confirm_discard_plans():
+            return
         self.auth_manager.clear_remembered_session()
         if self.auth_manager.authenticate_remembered_session():
             QMessageBox.warning(self, "Log Out", "Could not revoke the remembered session.")
             return
+        self.role_plans.clear()
+        self.plans_action.setEnabled(False)
         if self.debug_console is not None:
             self.debug_console.hide()
         self.hide()
@@ -695,6 +846,9 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
         dialog = VoxaViewAuthDialog(self.auth_manager, __version__)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             if self.authenticated_username != dialog.authenticated_username:
+                self.series_edit_states.clear()
+                self.selected_series.clear()
+                self.series_source_types = {}
                 self.studies.clear()
                 self.study_key = self.study = self.frame = None
                 self.engine.clear()
@@ -718,6 +872,12 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
             app.quit()
 
     def closeEvent(self, event):
+        if not self.confirm_discard_plans():
+            event.ignore()
+            return
+        self.role_plans.clear()
+        self.series_edit_states.clear()
+        self.selected_series.clear()
         self.save_main_workstation_splitter_state()
         if self.debug_console is not None:
             self.debug_console.refresh_timer.stop()
