@@ -7,6 +7,7 @@ from voxaview.app.qt import (
     Qt,
 )
 
+from .axial import Nav2AxialEngine
 from .browser import SeriesListWidget
 
 class DicomImageWidget(QWidget):
@@ -15,10 +16,14 @@ class DicomImageWidget(QWidget):
     def __init__(
         self,
         viewer,
-        empty_message="No DICOM study loaded"
+        empty_message="No DICOM study loaded", cell_id=0
     ):
         super().__init__()
         self.viewer = viewer
+        self.cell_id = cell_id
+        self.series_views = {}
+        self.native_frame = None
+        self.engine = Nav2AxialEngine()
         self.empty_message = str(
             empty_message
         )
@@ -43,19 +48,23 @@ class DicomImageWidget(QWidget):
         self.sync_transform()
 
     def zoom_in(self):
+        if self.native_frame is None:
+            return
         self.zoom_factor = min(self.zoom_factor * 1.20, 10.0)
         self.sync_transform()
 
     def zoom_out(self):
+        if self.native_frame is None:
+            return
         self.zoom_factor = max(self.zoom_factor / 1.20, 0.10)
         self.sync_transform()
 
     def sync_transform(self):
         nav = self.viewer.navigation
-        context = nav.context_copy(0)
+        context = nav.context_copy(self.cell_id)
         if context is not None:
             context.update(zoom=self.zoom_factor, pan=(self.pan_offset.x(), self.pan_offset.y()))
-            nav.update_cell_from_context(0, context, reason="Viewport transform")
+            nav.update_cell_from_context(self.cell_id, context, reason="Viewport transform")
         self.update()
 
     def get_display_geometry(self):
@@ -67,7 +76,7 @@ class DicomImageWidget(QWidget):
         if image_width <= 0 or image_height <= 0:
             return None
 
-        vertical_spacing, horizontal_spacing = self.viewer.get_current_view_spacing()
+        vertical_spacing, horizontal_spacing = self.viewer.get_current_view_spacing(self.cell_id)
         vertical_spacing = max(float(vertical_spacing), 1e-6)
         horizontal_spacing = max(float(horizontal_spacing), 1e-6)
 
@@ -149,9 +158,10 @@ class DicomImageWidget(QWidget):
         self.viewer.draw_viewport_corner_overlays(painter, self)
 
     def mousePressEvent(self, event):
+        self.viewer.activate_cell(self.cell_id)
+        self.setFocus()
         if self.pixmap is None:
             return
-        self.setFocus()
         self.last_mouse_position = event.globalPosition().toPoint()
         if event.button() == Qt.MouseButton.LeftButton:
             self.drag_mode = "window_level"
@@ -162,8 +172,8 @@ class DicomImageWidget(QWidget):
     def mouseMoveEvent(self, event):
         if self.pixmap is None:
             return
-        self.viewer.show_pixel_value(self.widget_to_image(event.position()))
-        if self.drag_mode is None:
+        self.viewer.show_pixel_value(self.widget_to_image(event.position()), self.cell_id)
+        if self.drag_mode is None or self.cell_id != self.viewer.active_cell:
             return
         position = event.globalPosition().toPoint()
         delta = position - self.last_mouse_position
@@ -181,6 +191,9 @@ class DicomImageWidget(QWidget):
         self.drag_mode = None
 
     def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.viewer.toggle_collage_viewport_maximized(self):
+            event.accept()
+            return
         if self.pixmap is not None:
             self.reset_view()
 
@@ -188,9 +201,10 @@ class DicomImageWidget(QWidget):
         delta = event.angleDelta().y() or event.pixelDelta().y()
         if delta and self.pixmap is not None:
             if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-                self.zoom_in() if delta > 0 else self.zoom_out()
+                if self.cell_id == self.viewer.active_cell:
+                    self.zoom_in() if delta > 0 else self.zoom_out()
             else:
-                self.viewer.change_slice(-1 if delta > 0 else 1)
+                self.viewer.scroll_cell(self.cell_id, -1 if delta > 0 else 1)
         event.accept()
 
     def dragEnterEvent(self, event):
@@ -198,6 +212,10 @@ class DicomImageWidget(QWidget):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
-        if event.source() is self.viewer.series_list:
-            self.viewer.select_series(self.viewer.series_list.currentRow())
+        if event.source() is self.viewer.series_list and event.mimeData().hasFormat(SeriesListWidget.MIME_TYPE):
+            try:
+                row = int(bytes(event.mimeData().data(SeriesListWidget.MIME_TYPE)).decode("ascii"))
+            except (UnicodeError, ValueError):
+                return
+            self.viewer.assign_dropped_series(self.cell_id, row)
             event.acceptProposedAction()

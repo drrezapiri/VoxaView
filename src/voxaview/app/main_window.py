@@ -6,16 +6,14 @@ from voxaview.app.qt import (
     QDialog,
     QFileDialog,
     QFont,
-    QFrame,
     QHBoxLayout,
-    QImage,
     QKeyEvent,
     QKeySequence,
     QLabel,
     QListWidget,
     QMainWindow,
     QMessageBox,
-    QPixmap,
+    QPoint,
     QPushButton,
     QRect,
     QSettings,
@@ -49,10 +47,11 @@ from voxaview.viewer.axial import Nav2AxialEngine
 from voxaview.viewer.browser import SeriesBrowser, SeriesListWidget
 from voxaview.viewer.controls import DisplayControls, ViewToolPalette, RightPaletteSelector
 from voxaview.viewer.navigation import Nav2NavigationCore
-from voxaview.viewer.viewport import DicomImageWidget
+from voxaview.viewer.multiview import NativeMultiview
+from voxaview.viewer.display import NativeDisplay
 
 
-class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls, IntakeDialogs):
+class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls, IntakeDialogs, NativeMultiview, NativeDisplay):
     def __init__(self, manager, username, log, settings=None):
         super().__init__()
         self.auth_manager = manager
@@ -62,19 +61,22 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
         self.dark_ui_enabled = self.app_settings.value("appearance/dark_ui", False, type=bool)
         self.debug_console = None
         self.selected_series = {}
-        self.series_edit_states = {}
         self.role_plans = {}
         self.studies = {}
         self.study_key = None
         self.study = None
         self.series_source_types = {}
         self.navigation = Nav2NavigationCore(1)
-        self.engine = Nav2AxialEngine()
-        self.frame = None
+        self.navigation.select_cell(0)
+        self.viewports = []
+        self.viewport_frames = []
+        self.collage_layout_splitters = []
+        self.collage_layout_count = 1
+        self.maximized_cell = None
+        self.thumbnail_cache = {}
         self.tool_mode = "window_level"
         self.setWindowTitle("VoxaView")
         self.resize(1400, 850)
-        self.image_widget = DicomImageWidget(self)
         self.build_controls()
         self.build_workstation()
         self.build_menus()
@@ -124,7 +126,8 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
         )
         self.series_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.series_list.customContextMenuRequested.connect(self.show_series_browser_context_menu)
-        self.series_list.currentRowChanged.connect(self.select_series)
+        self.series_list.currentRowChanged.connect(self.series_row_changed)
+        self.series_list.itemClicked.connect(lambda item: self.select_series(self.series_list.row(item)))
         left_widget = QWidget()
         left_widget.setObjectName("SeriesPanel")
         normal_series_layout = QVBoxLayout(left_widget)
@@ -175,13 +178,8 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
         self.reference_tab = QWidget()
         reference_tab_layout = QHBoxLayout(self.reference_tab)
         reference_tab_layout.setContentsMargins(0, 0, 0, 0)
-        active_frame = QFrame()
-        active_frame.setObjectName("CollageViewportFrame")
-        active_frame.setProperty("activeViewport", True)
-        cell_layout = QVBoxLayout(active_frame)
-        cell_layout.setContentsMargins(2, 2, 2, 2)
-        cell_layout.addWidget(self.image_widget)
-        reference_tab_layout.addWidget(active_frame)
+        self.add_viewport()
+        self.apply_collage_layout(1, activate_new=False)
         self.image_tabs.addTab(self.reference_tab, "Reference")
         image_and_slider = QHBoxLayout()
         image_and_slider.setContentsMargins(0, 0, 0, 0)
@@ -307,8 +305,20 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
         self.menu_dark_ui_action = view.addAction("Radiology Dark UI")
         self.menu_dark_ui_action.setCheckable(True)
         self.menu_dark_ui_action.toggled.connect(self.set_dark_ui_enabled)
+        presets_menu = view.addMenu("Window / Level Presets")
+        self.preset_actions = {}
+        for label in ("Auto", "Lung", "Mediastinum", "Bone"):
+            self.preset_actions[label] = presets_menu.addAction(label)
+            self.preset_actions[label].triggered.connect(lambda checked=False, name=label: self.apply_menu_preset(name))
+            self.preset_actions[label].setEnabled(False)
+        view.addSeparator()
+        self.menu_zoom_in_action = view.addAction("Zoom In", self.zoom_active_image)
+        self.menu_zoom_out_action = view.addAction("Zoom Out", self.zoom_out_active_image)
+        self.menu_reset_view_action = view.addAction("Reset View", self.reset_active_image_view)
+        tools_menu = self.menuBar().addMenu("&Tools")
+        self.menu_wl_tool_action = tools_menu.addAction("Window / Level Tool", lambda: self.set_tool_mode("window_level"))
         help_menu = self.menuBar().addMenu("&Help")
-        help_menu.addAction("Debug Console...", self.show_debug_console)
+        help_menu.addAction("Debug Console...", self.show_debug_console, QKeySequence("Ctrl+Shift+D"))
         help_menu.addAction("About VoxaView...", self.show_about)
         user_label = self.status_user_label = QLabel(f"User: {self.authenticated_username}")
         user_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -437,10 +447,12 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
         if mode == "add":
             self.cache_current_series_view()
         elif incoming:
+            self.clear_cells()
             self.selected_series.clear()
-            self.series_edit_states.clear()
         self.role_plans = plans
         self.plans_action.setEnabled(bool(plans))
+        if mode == "add" and incoming:
+            self.remap_appended_cells(studies)
         self.studies = studies
         if key is not None:
             with QSignalBlocker(self.study_combo):
@@ -460,15 +472,16 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
     def cache_current_series_view(self):
         if self.frame is None:
             return
-        self.series_edit_states[self.study_key, self.frame.series_uid] = self.current_view_state()
+        self.image_widget.series_views[self.study_key, self.frame.series_uid] = self.current_view_state()
 
     def current_view_state(self):
         w = self.image_widget
         uid = self.frame.series_uid
-        plane = self.slice_slider.value()
+        plane = self.navigation.cell(self.active_cell).slice_index
         frames = self.study.planes.get(uid)
-        return dict(slice=plane, width_level=self.window_level(),
-                    preset=self.viewport_window_combo.currentText(), zoom=w.zoom_factor,
+        return dict(pet_colormap=self.navigation.context_copy(self.active_cell).get("pet_colormap", "Hot"),
+                    slice=plane, width_level=self.window_level(),
+                    preset=self.navigation.cell(self.active_cell).render_context["preset"], zoom=w.zoom_factor,
                     pan=w.pan_offset, sop=str(self.frame.dataset.SOPInstanceUID),
                     frame_number=frames[plane][1] if frames else None)
 
@@ -476,7 +489,7 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
         if self.frame and (key, uid) == (self.study_key, self.frame.series_uid):
             state = self.current_view_state()
         else:
-            state = self.series_edit_states.get((key, uid), {})
+            state = self.image_widget.series_views.get((key, uid), {})
         plane = min(state.get("slice", 0), study.count(uid)-1)
         if state and uid in study.planes:
             # An append can move the selected physical plane in a sorted stack.
@@ -484,14 +497,22 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
                           if str(ds.SOPInstanceUID) == state["sop"] and number == state["frame_number"]), plane)
         return state, plane
 
-    def prepare_study(self, study, uid=None, restore=True, key=None):
-        engine = Nav2AxialEngine()
+    def study_thumbnails(self, study, engine):
         thumbs = []
         for i, series_uid in enumerate(study.series):
             frame = study.read_frame(engine, i, study.count(series_uid)//2)
             thumbs.append(self.create_series_thumbnail_from_array(
                 frame.image, frame.photometric, frame.window_center, frame.window_width, 128))
-        uid = uid or self.selected_series.get(key) or next(iter(study.series))
+        return thumbs
+
+    def prepare_study(self, study, uid=None, restore=True, key=None):
+        engine = Nav2AxialEngine()
+        cached, thumbs = self.thumbnail_cache.get(key, (None, None))
+        if cached is not study:
+            thumbs = self.study_thumbnails(study, engine)
+        if uid is None:
+            remembered = self.selected_series.get(key)
+            uid = remembered if remembered in study.series else next(iter(study.series))
         index = list(study.series).index(uid)
         state, plane = self.saved_state(study, key, uid) if restore else ({}, 0)
         return engine, thumbs, index, plane, study.read_frame(engine, index, plane), state
@@ -499,19 +520,31 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
     def install_study(self, key, prepared):
         engine, thumbnails, index, plane, frame, state = prepared
         self.engine.clear()
-        self.engine = engine
-        self.study_key = key
-        self.study = self.studies[key]
-        self.series_source_types = self.study.source_types
-        self.navigation.clear_cell(0)
-        with QSignalBlocker(self.series_list):
-            self.series_list.clear()
-            for uid, thumb in zip(self.study.series, thumbnails):
-                self.add_series_browser_item(uid, self.study.info[uid], self.study.count(uid), thumb)
-            self.series_list.setCurrentRow(index)
+        self.image_widget.engine = engine
+        self.thumbnail_cache[key] = (self.studies[key], thumbnails)
+        self.display_series_list(key)
         self.assign_frame(index, frame, plane, state)
         self.viewport_toolbar.setEnabled(True)
         self.right_palette_container.setEnabled(True)
+
+    def display_series_list(self, key):
+        study = self.studies[key]
+        cached_study, thumbnails = self.thumbnail_cache.get(key, (None, None))
+        if cached_study is not study:
+            thumbnails = self.study_thumbnails(study, Nav2AxialEngine())
+            self.thumbnail_cache[key] = (study, thumbnails)
+        self.study_key, self.study = key, study
+        self.series_source_types = study.source_types
+        with QSignalBlocker(self.study_combo):
+            self.study_combo.setCurrentIndex(list(self.studies).index(key))
+        with QSignalBlocker(self.series_list):
+            self.series_list.clear()
+            for uid, thumb in zip(study.series, thumbnails):
+                self.add_series_browser_item(uid, study.info[uid], study.count(uid), thumb)
+
+    def series_row_changed(self, index):
+        if not self.series_list.handling_mouse:
+            self.select_series(index)
 
     def select_study(self, index):
         keys = list(self.studies)
@@ -537,88 +570,67 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
             frame = self.study.read_frame(self.engine, index, plane)
         except Exception:
             with QSignalBlocker(self.series_list):
-                self.series_list.setCurrentRow(self.navigation.cell(0).series_index)
+                self.series_list.setCurrentRow(self.navigation.cell(self.active_cell).series_index)
             self.show_error("The selected series is no longer readable.")
             return
         self.cache_current_series_view()
         self.assign_frame(index, frame, plane, state)
 
     def assign_frame(self, index, frame, plane, state):
-        self.frame = frame
+        widget = self.image_widget
+        widget.native_frame = frame
         self.selected_series[self.study_key] = frame.series_uid
-        self.image_widget.reset_view()
-        if state:
-            self.image_widget.zoom_factor = state["zoom"]
-            self.image_widget.pan_offset = state["pan"]
-        self.navigation.assign_series(0, index, context={
-            "series_index": index, "slice": plane, "orientation": "axial",
-            "zoom": self.image_widget.zoom_factor,
-            "pan": (self.image_widget.pan_offset.x(), self.image_widget.pan_offset.y()),
+        widget.zoom_factor = state.get("zoom", 1.)
+        widget.pan_offset = state.get("pan", QPoint())
+        widget.drag_mode = None
+        self.navigation.assign_series(self.active_cell, index, context={
+            "series_index": index, "series_uid": frame.series_uid, "study_key": self.study_key,
+            "slice": plane, "orientation": "axial", "zoom": widget.zoom_factor,
+            "pan": (widget.pan_offset.x(), widget.pan_offset.y()),
+            "pet_colormap": state.get("pet_colormap", "Hot"),
         })
-        self.navigation.select_cell(0)
-        self.image_widget.drag_mode = None
-        directions = np.array(frame.dataset.ImageOrientationPatient).reshape(2, 3)
-        normal = np.cross(*directions)
-        self.status_plane_label.setText("Plane: " + ("Sagittal", "Coronal", "Axial")[np.argmax(abs(normal))])
-        cache = self.study.volumes.get(frame.series_uid)
-        if cache and not cache["physical_grid"]:
-            self.status_plane_label.setText("Plane: Native grid")
-        with QSignalBlocker(self.slice_slider):
-            self.slice_slider.setRange(0, self.study.count(frame.series_uid)-1)
-            self.slice_slider.setValue(plane)
-        with QSignalBlocker(self.viewport_window_combo):
-            self.viewport_window_combo.clear()
-            self.viewport_window_combo.addItems(
-                ["Auto"] + (list(self.presets) if frame.modality == "CT" else []) + ["Custom"])
-        for button in (self.lung_button, self.mediastinum_button, self.bone_button, self.abdomen_button,
-                       self.vascular_liver_button, self.cns_button, self.stroke_button, self.hemorrhage_button):
-            button.setEnabled(frame.modality == "CT")
-        self.viewport_custom_wl_container.hide()
         if state:
             self.set_window_level(*state["width_level"], preset=state["preset"])
         else:
             self.set_auto_window()
+        with QSignalBlocker(self.series_list):
+            self.series_list.setCurrentRow(index)
+        self.sync_active_controls()
 
     def slider_slice_changed(self, index):
-        if self.frame is None:
-            return
-        cell = self.navigation.cell(0)
-        try:
-            frame = self.study.read_frame(self.engine, cell.series_index, index)
-        except Exception:
-            with QSignalBlocker(self.slice_slider):
-                self.slice_slider.setValue(cell.slice_index)
-            self.show_error("The selected DICOM frame is no longer readable.")
-            return
-        self.frame = frame
-        self.navigation.set_slice(0, index)
-        if (self.viewport_window_combo.currentText() == "Auto" and
-                self.study.planes.get(frame.series_uid) and self.study.planes[frame.series_uid][index][1] is not None):
-            self.set_auto_window()
-        else:
-            self.render_frame()
+        self.set_cell_slice(self.active_cell, index)
 
     def change_slice(self, step):
-        self.slice_slider.setValue(self.slice_slider.value() + step)
+        self.scroll_cell(self.active_cell, step)
 
-    def get_current_view_spacing(self):
-        return tuple(self.frame.dataset.PixelSpacing) if self.frame is not None else (1, 1)
+    def get_current_view_spacing(self, cell_id=None):
+        frame = self.viewports[self.active_cell if cell_id is None else cell_id].native_frame
+        return tuple(frame.dataset.PixelSpacing) if frame is not None else (1, 1)
 
-    def show_pixel_value(self, point):
-        if self.frame is None or point is None:
+    def show_pixel_value(self, point, cell_id=None):
+        cell_id = self.active_cell if cell_id is None else cell_id
+        frame = self.viewports[cell_id].native_frame
+        if frame is None or point is None:
             self.status_pixel_label.clear()
             return
         row, column = int(point.y()), int(point.x())
-        ds = self.frame.dataset
-        value = self.frame.image[row, column]
-        unit = str(getattr(ds, "RescaleType", "") or getattr(ds, "Units", ""))
-        cache = self.study.volumes.get(self.frame.series_uid)
+        ds = frame.dataset
+        value = frame.image[row, column]
+        unit = self.value_unit(frame)
+        state = self.navigation.cell(cell_id)
+        study = self.studies[state.render_context["study_key"]]
+        cache = study.volumes.get(frame.series_uid)
         if cache and not cache["physical_grid"]:
-            self.status_pixel_label.setText(f"{value:g} {unit}   Voxel: {column}, {row}, {self.slice_slider.value()}")
+            self.status_pixel_label.setText(f"{value:g} {unit}   Voxel: {column}, {row}, {state.slice_index}")
             return
-        xyz = patient_position(ds, row, column)
-        self.status_pixel_label.setText(
-            f"{value:g} {unit}   XYZ: {xyz[0]:.1f}, {xyz[1]:.1f}, {xyz[2]:.1f} mm")
+        try:
+            xyz = patient_position(ds, row, column)
+            if np.shape(xyz) != (3,) or not np.isfinite(xyz).all():
+                raise ValueError("Invalid patient position")
+            position = f"XYZ: {xyz[0]:.1f}, {xyz[1]:.1f}, {xyz[2]:.1f} mm"
+        except (AttributeError, ValueError, TypeError, IndexError):
+            position = "XYZ: unavailable"
+        self.status_pixel_label.setText(f"{value:g} {unit}   {position}")
 
     def zoom_active_image(self):
         self.image_widget.zoom_in()
@@ -673,39 +685,19 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
         self.set_window_level(width, level)
 
     def window_level(self):
-        cell = self.navigation.cell(0)
+        cell = self.navigation.cell(self.active_cell)
         return cell.window_width, cell.window_center
 
     def set_window_level(self, width, level, preset="Custom"):
-        if self.frame is None:
+        if self.frame is None or width <= 0 or not np.isfinite([width, level]).all():
             return
-        context = self.navigation.context_copy(0)
-        context.update(window_width=width, window_center=level, window_level=level)
-        self.navigation.update_cell_from_context(0, context, reason="Window / Level")
-        with QSignalBlocker(self.viewport_window_combo):
-            self.viewport_window_combo.setCurrentText(preset)
-        self.viewport_custom_wl_container.setVisible(preset == "Custom")
-        for field in (self.width_input, self.viewport_custom_width_input):
-            field.setText(f"{width:g}")
-        for field in (self.level_input, self.viewport_custom_level_input):
-            field.setText(f"{level:g}")
-        self.render_frame()
-
-    def render_frame(self):
-        width, level = self.window_level()
-        gray = self.engine.to_uint8(self.frame, window_center=level, window_width=width)
-        pixels = self.nav2_pet_colormap_rgb(gray, "Hot") if self.is_pet() else gray
-        fmt = QImage.Format.Format_RGB888 if self.is_pet() else QImage.Format.Format_Grayscale8
-        height, columns = gray.shape
-        image = QImage(pixels.data, columns, height, pixels.strides[0], fmt).copy()
-        self.image_widget.set_image(QPixmap.fromImage(image))
-        index = self.navigation.cell(0).slice_index
-        count = self.slice_slider.maximum()+1
-        self.status_slice_label.setText(f"Slice: {index+1}/{count}")
-        self.status_wl_label.setText(f"W/L: {width:g} / {level:g}")
-        self.status_pixel_label.clear()
-        self.image_widget.v321_debug_overlay_text = (
-            f"Ser {self.frame.series_uid}\nStudy {self.frame.dataset.StudyInstanceUID}\nSlice {index+1}/{count}")
+        context = self.navigation.context_copy(self.active_cell)
+        context.update(window_width=width, window_center=level, window_level=level, preset=preset)
+        if self.is_pet():
+            context.update(pet_min=level - width * .5, pet_max=level + width * .5)
+        self.navigation.update_cell_from_context(self.active_cell, context, reason="Window / Level")
+        self.render_cell(self.active_cell)
+        self.sync_active_controls()
 
     def nav2_pet_colormap_rgb(
         self,
@@ -846,13 +838,12 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
         dialog = VoxaViewAuthDialog(self.auth_manager, __version__)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             if self.authenticated_username != dialog.authenticated_username:
-                self.series_edit_states.clear()
                 self.selected_series.clear()
                 self.series_source_types = {}
                 self.studies.clear()
-                self.study_key = self.study = self.frame = None
+                self.study_key = self.study = None
                 self.engine.clear()
-                self.navigation.clear_cell(0)
+                self.clear_cells()
                 self.image_widget.set_image(None)
                 self.series_list.clear()
                 self.study_combo.clear()
@@ -861,6 +852,7 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
                 self.status_slice_label.setText("Slice: —")
                 self.status_wl_label.setText("W/L: Auto")
                 self.status_pixel_label.clear()
+                self.sync_active_controls()
                 self.viewport_toolbar.setEnabled(False)
                 self.right_palette_container.setEnabled(False)
             self.authenticated_username = dialog.authenticated_username
@@ -876,16 +868,15 @@ class Workstation(QMainWindow, WorkstationLayout, SeriesBrowser, DisplayControls
             event.ignore()
             return
         self.role_plans.clear()
-        self.series_edit_states.clear()
         self.selected_series.clear()
         self.save_main_workstation_splitter_state()
         if self.debug_console is not None:
             self.debug_console.refresh_timer.stop()
             self.debug_console.close()
         self.engine.clear()
-        self.navigation.clear_cell(0)
+        self.clear_cells()
         self.studies.clear()
-        self.study = self.frame = None
+        self.study = None
         self.image_widget.set_image(None)
         QApplication.instance().setProperty("voxaview_authenticated_user", "")
         self.log.append("INFO", "Workspace closed.", source="Session")

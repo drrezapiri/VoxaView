@@ -26,6 +26,7 @@ class SeriesListWidget(QListWidget):
     def __init__(self, viewer):
         super().__init__()
         self.viewer = viewer
+        self.handling_mouse = False
         self.setDragEnabled(True)
         self.setDragDropMode(
             QAbstractItemView.DragDropMode.DragOnly
@@ -33,6 +34,14 @@ class SeriesListWidget(QListWidget):
         self.setDefaultDropAction(
             Qt.DropAction.CopyAction
         )
+
+    def mousePressEvent(self, event):
+        # A drag starts with a row change. Assignment belongs to the actual click or drop.
+        self.handling_mouse = True
+        try:
+            super().mousePressEvent(event)
+        finally:
+            self.handling_mouse = False
 
     def startDrag(self, supported_actions):
         row = int(self.currentRow())
