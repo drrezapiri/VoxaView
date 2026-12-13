@@ -2,6 +2,7 @@
 from voxaview.app.qt import (
     QComboBox,
     QFrame,
+    QDoubleSpinBox,
     QGridLayout,
     Qt,
     QSizePolicy,
@@ -225,6 +226,47 @@ class DisplayControls:
         viewport_separator_1.setFrameShape(QFrame.Shape.VLine)
         viewport_separator_1.setFrameShadow(QFrame.Shadow.Plain)
         viewport_toolbar_layout.addWidget(viewport_separator_1)
+        self.viewport_collage_button = make_view_icon_button(
+            "layout",
+            "Enable / disable multi-view collage",
+            checkable=True
+        )
+        self.viewport_collage_button.setChecked(False)
+        self.viewport_collage_button.toggled.connect(
+            self.toggle_collage_mode
+        )
+        viewport_toolbar_layout.addWidget(self.viewport_collage_button)
+
+        self.viewport_layout_combo = QComboBox()
+        self.viewport_layout_combo.setObjectName("ViewportCompactCombo")
+        self.viewport_layout_combo.addItem("1×2", 2)
+        self.viewport_layout_combo.addItem("1+2", 3)
+        self.viewport_layout_combo.addItem("2×2", 4)
+        try:
+            saved_collage_count = int(
+                self.app_settings.value(
+                    "ui/collage/layout_count",
+                    2
+                )
+            )
+        except Exception:
+            saved_collage_count = 2
+        saved_layout_index = self.viewport_layout_combo.findData(
+            saved_collage_count
+        )
+        if saved_layout_index >= 0:
+            self.viewport_layout_combo.setCurrentIndex(
+                saved_layout_index
+            )
+        self.viewport_layout_combo.setFixedWidth(68)
+        self.viewport_layout_combo.setToolTip(
+            "Multi-view collage layout"
+        )
+        self.viewport_layout_combo.currentIndexChanged.connect(
+            self.collage_layout_combo_changed
+        )
+        self.viewport_layout_combo.setVisible(False)
+        viewport_toolbar_layout.addWidget(self.viewport_layout_combo)
         plane = QComboBox()
         plane.setObjectName("ViewportCompactCombo")
         plane.addItem("Axial")
@@ -290,6 +332,92 @@ class DisplayControls:
         custom_wl_layout.addWidget(self.viewport_custom_apply_button)
         self.viewport_custom_wl_container.setVisible(False)
         viewport_toolbar_layout.addWidget(self.viewport_custom_wl_container)
+        self.viewport_pet_controls_container = QWidget()
+        self.viewport_pet_controls_container.setObjectName(
+            "ViewportInlineControls"
+        )
+        viewport_pet_layout = QHBoxLayout(
+            self.viewport_pet_controls_container
+        )
+        viewport_pet_layout.setContentsMargins(0, 0, 0, 0)
+        viewport_pet_layout.setSpacing(3)
+
+        self.viewport_pet_colormap_combo = QComboBox()
+        self.viewport_pet_colormap_combo.setObjectName(
+            "ViewportCompactCombo"
+        )
+        self.viewport_pet_colormap_combo.addItems(
+            [
+                "Hot",
+                "Rainbow",
+                "Viridis",
+                "Green",
+                "Magenta",
+                "Grayscale"
+            ]
+        )
+        self.viewport_pet_colormap_combo.setFixedWidth(92)
+        self.viewport_pet_colormap_combo.setToolTip(
+            "PET color map"
+        )
+
+        self.viewport_pet_min_label = QLabel("Min")
+        self.viewport_pet_min_label.setObjectName("ViewportInlineLabel")
+        self.viewport_pet_min_spin = QDoubleSpinBox()
+        self.viewport_pet_min_spin.setObjectName("ViewportCompactSpin")
+
+        self.viewport_pet_max_label = QLabel("Max")
+        self.viewport_pet_max_label.setObjectName("ViewportInlineLabel")
+        self.viewport_pet_max_spin = QDoubleSpinBox()
+        self.viewport_pet_max_spin.setObjectName("ViewportCompactSpin")
+
+        for spin in (
+            self.viewport_pet_min_spin,
+            self.viewport_pet_max_spin
+        ):
+            spin.setRange(-1.0e12, 1.0e12)
+            spin.setDecimals(3)
+            spin.setKeyboardTracking(False)
+            spin.setFixedWidth(76)
+
+        self.viewport_pet_min_spin.setToolTip(
+            "PET display range minimum"
+        )
+        self.viewport_pet_max_spin.setToolTip(
+            "PET display range maximum"
+        )
+
+        self.viewport_pet_auto_button = QPushButton("Auto")
+        self.viewport_pet_auto_button.setObjectName("ViewportCompactAction")
+        self.viewport_pet_auto_button.setFixedSize(45, 28)
+        self.viewport_pet_auto_button.setToolTip(
+            "Automatically choose a robust PET display range"
+        )
+
+        viewport_pet_layout.addWidget(self.viewport_pet_colormap_combo)
+        viewport_pet_layout.addWidget(self.viewport_pet_min_label)
+        viewport_pet_layout.addWidget(self.viewport_pet_min_spin)
+        viewport_pet_layout.addWidget(self.viewport_pet_max_label)
+        viewport_pet_layout.addWidget(self.viewport_pet_max_spin)
+        viewport_pet_layout.addWidget(self.viewport_pet_auto_button)
+
+        self.viewport_pet_colormap_combo.currentTextChanged.connect(
+            self.set_pet_display_colormap
+        )
+        self.viewport_pet_min_spin.valueChanged.connect(
+            self.viewport_pet_range_changed
+        )
+        self.viewport_pet_max_spin.valueChanged.connect(
+            self.viewport_pet_range_changed
+        )
+        self.viewport_pet_auto_button.clicked.connect(
+            self.set_pet_display_auto_range
+        )
+
+        self.viewport_pet_controls_container.setVisible(False)
+        viewport_toolbar_layout.addWidget(
+            self.viewport_pet_controls_container
+        )
         viewport_toolbar_layout.addStretch(1)
         self.viewport_toolbar.setLayout(viewport_toolbar_layout)
         self.window_group = QGroupBox(
@@ -435,6 +563,142 @@ class ViewToolPalette(QWidget):
         # palette.
         layout.addWidget(
             self.viewer.window_group
+        )
+        self.pet_display_group = QGroupBox(
+            "PET Display"
+        )
+        pet_display_layout = QVBoxLayout()
+
+        self.pet_target_label = QLabel(
+            "PET source: —"
+        )
+        self.pet_target_label.setWordWrap(
+            True
+        )
+        self.pet_target_label.setStyleSheet(
+            "font-weight: bold;"
+        )
+        pet_display_layout.addWidget(
+            self.pet_target_label
+        )
+
+        pet_color_row = QHBoxLayout()
+        pet_color_row.addWidget(
+            QLabel(
+                "Color map"
+            )
+        )
+
+        self.pet_colormap_combo = QComboBox()
+        self.pet_colormap_combo.addItems(
+            [
+                "Hot",
+                "Rainbow",
+                "Viridis",
+                "Green",
+                "Magenta",
+                "Grayscale"
+            ]
+        )
+        self.pet_colormap_combo.setToolTip(
+            "Color map for PET. In CT+PET fusion this changes only the PET "
+            "overlay; CT Window/Level remains independent."
+        )
+        pet_color_row.addWidget(
+            self.pet_colormap_combo,
+            1
+        )
+        pet_display_layout.addLayout(
+            pet_color_row
+        )
+
+        pet_range_row = QHBoxLayout()
+        pet_range_row.addWidget(
+            QLabel(
+                "Min"
+            )
+        )
+
+        self.pet_min_spin = QDoubleSpinBox()
+        self.pet_max_spin = QDoubleSpinBox()
+
+        for spin in (
+            self.pet_min_spin,
+            self.pet_max_spin
+        ):
+            spin.setRange(
+                -1.0e12,
+                1.0e12
+            )
+            spin.setDecimals(
+                3
+            )
+            spin.setKeyboardTracking(
+                False
+            )
+            spin.setMinimumWidth(
+                90
+            )
+
+        pet_range_row.addWidget(
+            self.pet_min_spin,
+            1
+        )
+        pet_range_row.addWidget(
+            QLabel(
+                "Max"
+            )
+        )
+        pet_range_row.addWidget(
+            self.pet_max_spin,
+            1
+        )
+        pet_display_layout.addLayout(
+            pet_range_row
+        )
+
+        self.pet_auto_range_button = QPushButton(
+            "Auto Range"
+        )
+        self.pet_auto_range_button.setToolTip(
+            "Choose a robust PET display range from the available image/volume. "
+            "Values stay in the original DICOM PET units."
+        )
+        pet_display_layout.addWidget(
+            self.pet_auto_range_button
+        )
+
+        self.pet_unit_label = QLabel(
+            "Unit: —"
+        )
+        self.pet_unit_label.setWordWrap(
+            True
+        )
+        pet_display_layout.addWidget(
+            self.pet_unit_label
+        )
+
+        self.pet_display_group.setLayout(
+            pet_display_layout
+        )
+        self.pet_display_group.setVisible(
+            False
+        )
+        layout.addWidget(
+            self.pet_display_group
+        )
+
+        self.pet_colormap_combo.currentTextChanged.connect(
+            self.viewer.set_pet_display_colormap
+        )
+        self.pet_min_spin.valueChanged.connect(
+            self.viewer.pet_display_range_changed
+        )
+        self.pet_max_spin.valueChanged.connect(
+            self.viewer.pet_display_range_changed
+        )
+        self.pet_auto_range_button.clicked.connect(
+            self.viewer.set_pet_display_auto_range
         )
         navigation_group = QGroupBox(
             "Navigation"
